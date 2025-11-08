@@ -88,51 +88,76 @@ class SimpleBucketDP(nn.Module):
     """
     Simple Bucketed Data Parallelism wrapper.
     Groups parameters into buckets and synchronizes gradients when bucket is full.
+
+    Key insight: Gradients become ready in REVERSE order (last layer first),
+    so we bucket parameters in reverse order to enable early communication.
     """
-    def __init__(self, module, process_group, num_buckets=2):
+    def __init__(self, module, process_group, bucket_size_mb=25):
         """
         Args:
             module: The model to wrap
             process_group: Process group for gradient synchronization
-            num_buckets: Number of buckets to divide parameters into
+            bucket_size_mb: Target size of each bucket in megabytes
         """
         super().__init__()
         self.module = module
         self.process_group = process_group
 
-        # Get all parameters that require gradients
+        # Get all parameters that require gradients IN REVERSE ORDER
+        # (gradients become ready from last layer to first layer)
         params = [p for p in module.parameters() if p.requires_grad]
+        params = list(reversed(params))
 
-        # Divide parameters into buckets (simple round-robin)
-        self.buckets = [SimpleBucket([], process_group) for _ in range(num_buckets)]
+        # Calculate bucket size in number of elements (assuming float32 = 4 bytes)
+        bucket_size_elements = bucket_size_mb * 1024 * 1024 // 4
 
-        for i, param in enumerate(params):
-            bucket_idx = i % num_buckets
-            self.buckets[bucket_idx].params.append(param)
-            self.buckets[bucket_idx].param_to_offset[param] = None  # Will be set later
+        # Divide parameters into buckets by filling each bucket up to size limit
+        self.buckets = []
+        self.param_to_bucket = {}  # Map each param to its bucket index
 
-        # Re-calculate offsets for each bucket after assignment
-        for bucket in self.buckets:
-            offset = 0
-            for p in bucket.params:
-                bucket.param_to_offset[p] = (offset, offset + p.numel())
-                offset += p.numel()
-            bucket.total_numel = offset
+        current_bucket_params = []
+        current_bucket_size = 0
+
+        for param in params:
+            param_size = param.numel()
+
+            # If adding this param would exceed bucket size, start a new bucket
+            # (unless current bucket is empty - always add at least one param per bucket)
+            if current_bucket_size > 0 and current_bucket_size + param_size > bucket_size_elements:
+                # Finalize current bucket
+                bucket = SimpleBucket(current_bucket_params, process_group)
+                self.buckets.append(bucket)
+
+                # Start new bucket
+                current_bucket_params = [param]
+                current_bucket_size = param_size
+            else:
+                # Add to current bucket
+                current_bucket_params.append(param)
+                current_bucket_size += param_size
+
+            self.param_to_bucket[param] = len(self.buckets)
+
+        # Don't forget the last bucket
+        if current_bucket_params:
+            bucket = SimpleBucket(current_bucket_params, process_group)
+            self.buckets.append(bucket)
+            for param in current_bucket_params:
+                self.param_to_bucket[param] = len(self.buckets) - 1
 
         # Register backward hooks
         self._register_hooks()
 
     def _register_hooks(self):
         """Register hooks to detect when gradients are ready."""
-        for bucket_idx, bucket in enumerate(self.buckets):
-            for param in bucket.params:
-                # Use a closure to capture bucket_idx and param
-                def make_hook(b_idx, p):
-                    def hook(grad):
-                        self.buckets[b_idx].mark_ready(p)
-                    return hook
+        for param, bucket_idx in self.param_to_bucket.items():
+            # Use a closure to capture bucket_idx and param
+            def make_hook(b_idx, p):
+                def hook(grad):
+                    self.buckets[b_idx].mark_ready(p)
+                return hook
 
-                param.register_post_accumulate_grad_hook(make_hook(bucket_idx, param))
+            param.register_post_accumulate_grad_hook(make_hook(bucket_idx, param))
 
     def forward(self, *inputs, **kwargs):
         return self.module(*inputs, **kwargs)
@@ -186,8 +211,9 @@ def test_bucket_dp():
     model_reference.load_state_dict(model_bucketed.state_dict())
 
     # Wrap one model with SimpleBucketDP
+    # Use small bucket size (0.001 MB) to create multiple buckets for testing
     pg = dist.group.WORLD
-    model_bucketed = SimpleBucketDP(model_bucketed, process_group=pg, num_buckets=2)
+    model_bucketed = SimpleBucketDP(model_bucketed, process_group=pg, bucket_size_mb=0.001)
 
     # Create different data on each rank
     batch_size = 4
@@ -244,10 +270,17 @@ def test_bucket_dp():
         print(f"\n[Rank {rank}] ❌ TESTS FAILED! Gradients do not match.")
 
     # ===== Test 5: Verify bucket info =====
-    print(f"\n[Rank {rank}] Bucket information:")
+    print(f"\n[Rank {rank}] Bucket information (in reverse order - last layer first):")
     for i, bucket in enumerate(model_bucketed.buckets):
-        print(f"[Rank {rank}]   Bucket {i}: {len(bucket.params)} parameters, "
+        param_names = []
+        for p in bucket.params:
+            for name, param in model_bucketed.module.named_parameters():
+                if param is p:
+                    param_names.append(name)
+                    break
+        print(f"[Rank {rank}]   Bucket {i}: {len(bucket.params)} params, "
               f"{bucket.total_numel} elements")
+        print(f"[Rank {rank}]              Parameters: {param_names}")
 
     dist.destroy_process_group()
 
