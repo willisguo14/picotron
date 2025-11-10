@@ -113,7 +113,6 @@ class SimpleBucketDP(nn.Module):
 
         # Divide parameters into buckets by filling each bucket up to size limit
         self.buckets = []
-        self.param_to_bucket = {}  # Map each param to its bucket index
 
         current_bucket_params = []
         current_bucket_size = 0
@@ -136,14 +135,16 @@ class SimpleBucketDP(nn.Module):
                 current_bucket_params.append(param)
                 current_bucket_size += param_size
 
-            self.param_to_bucket[param] = len(self.buckets)
-
         # Don't forget the last bucket
         if current_bucket_params:
             bucket = SimpleBucket(current_bucket_params, process_group)
             self.buckets.append(bucket)
-            for param in current_bucket_params:
-                self.param_to_bucket[param] = len(self.buckets) - 1
+
+        # Build param to bucket mapping AFTER all buckets are created
+        self.param_to_bucket = {}
+        for bucket_idx, bucket in enumerate(self.buckets):
+            for param in bucket.params:
+                self.param_to_bucket[param] = bucket_idx
 
         # Register backward hooks
         self._register_hooks()
