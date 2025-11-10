@@ -25,19 +25,21 @@ class SimpleBucket:
             params: List of parameters in this bucket
             process_group: Process group for all-reduce
         """
-        self.params = list(params)
+        # Store params as a list for iteration, and as a set for fast membership checks
+        params_list = list(params)
+        self.params = set(params_list)  # Use set for O(1) membership checks (like production code)
         self.params_ready = set()  # Track which params have gradients ready
         self.process_group = process_group
         self.world_size = dist.get_world_size(group=process_group)
 
         # Calculate total size for gradient buffer
-        self.total_numel = sum(p.numel() for p in self.params)
+        self.total_numel = sum(p.numel() for p in params_list)
         self.grad_buffer = None
 
         # Store offset information for each parameter in the buffer
         self.param_to_offset = {}
         offset = 0
-        for p in self.params:
+        for p in params_list:
             self.param_to_offset[p] = (offset, offset + p.numel())
             offset += p.numel()
 
